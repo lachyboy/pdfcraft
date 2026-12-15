@@ -1,8 +1,7 @@
-//! The Tesseract engine: an installed `tesseract` binary driven as an optional external
-//! process (`tesseract <png> stdout -l <lang> tsv`), never linked, never bundled, never
-//! downloaded. The whole module is compiled out for wasm32, where nothing may spawn.
+//! Tesseract runs in a separate process. Windows offline builds pin the packaged executable.
+//! Other builds use an installed program. No runtime download is made.
 //!
-//! Security posture (hard rules): the program path comes from the PATH or a user-configured
+//! Security posture (hard rules): the program path comes from the package, PATH or a user-configured
 //! location, never from document data; the language code is allow-listed before it reaches a
 //! process; the page image goes to a private temp file (a fresh 0700 directory holding a 0600
 //! file on Unix) that is deleted afterwards; the run has a timeout and an output size cap; and
@@ -191,11 +190,40 @@ fn locate(configured: Option<std::ffi::OsString>, search: impl FnOnce() -> Optio
     }
 }
 
-/// The first `tesseract` on the PATH that is an existing executable file. Entries that are not
+/// Only package builds opt in. Never discover arbitrary helpers beside an ordinary download.
+pub fn offline_build() -> bool {
+    cfg!(windows) && option_env!("PDFCRAFT_OFFLINE_OCR_SHA256").is_some() && std::env::var_os("PDFCRAFT_TESSERACT").is_none()
+}
+
+fn packaged_path() -> Option<PathBuf> {
+    offline_build().then_some(())?;
+    Some(std::env::current_exe().ok()?.parent()?.join("models").join("pdfcraft-ocr.exe"))
+}
+
+fn check_program(path: &Path, expected: &str) -> bool {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+    let Ok(mut file) = std::fs::File::open(path) else { return false };
+    let mut digest = Sha256::new();
+    let mut buffer = [0; 16384];
+    loop {
+        match file.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(n) => digest.update(&buffer[..n]),
+            Err(_) => return false,
+        }
+    }
+    digest.finalize().iter().map(|b| format!("{b:02x}")).collect::<String>() == expected
+}
+
+/// The pinned program on offline builds, otherwise the first executable on PATH. Entries that are not
 /// absolute are refused: a relative PATH entry resolves against the caller's working
 /// directory, which is neither stable nor a safe place to find a program. Also named by
 /// `ocr_status` (the engine reports where it would look, without probing).
 pub fn path_search() -> Option<PathBuf> {
+    if offline_build() {
+        return packaged_path().filter(|p| program_is_executable(p));
+    }
     path_search_in(std::env::split_paths(&std::env::var_os("PATH")?))
 }
 
@@ -447,6 +475,11 @@ impl TesseractCli {
         // wrapper script's children (grandchildren of this process) may survive the kill; the
         // cap and the timeout still bound what this run reads and how long it waits.
         let mut command = std::process::Command::new(&self.program);
+        if packaged_path().as_ref() == Some(&self.program) {
+            if !check_program(&self.program, option_env!("PDFCRAFT_OFFLINE_OCR_SHA256").unwrap_or_default()) {
+                return Err(OcrError::Process("the packaged OCR program failed its integrity check".into()));
+            }
+        }
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt as _;
@@ -455,24 +488,27 @@ impl TesseractCli {
             // output files above are unaffected.
             command.creation_flags(0x0800_0000);
         }
-        let mut child =
-            command
-                .args(args)
-                .stdin(std::process::Stdio::null())
-                .stdout(out_file)
-                .stderr(err_file)
-                .current_dir(&dir.path)
-                // A minimal environment: nothing from the document or the caller's shell beyond
-                // what an installed tesseract needs — its data prefix, the PATH (bare-name lookup
-                // and DLL loading), the Windows system root, and a temp dir it may write to.
-                .env_clear()
-                .envs(std::env::vars().filter(|(k, _)| {
+        command
+            .args(args)
+            .stdin(std::process::Stdio::null())
+            .stdout(out_file)
+            .stderr(err_file)
+            .current_dir(&dir.path)
+            // A minimal environment: nothing from the document or the caller's shell beyond
+            // what an installed tesseract needs — its data prefix, the PATH (bare-name lookup
+            // and DLL loading), the Windows system root, and a temp dir it may write to.
+            .env_clear()
+            .envs(
+                std::env::vars().filter(|(k, _)| {
                     k.eq_ignore_ascii_case("TESSDATA_PREFIX") || k.eq_ignore_ascii_case("PATH") || k.eq_ignore_ascii_case("SystemRoot")
-                }))
-                .env("TMP", &dir.path)
-                .env("TEMP", &dir.path)
-                .spawn()
-                .map_err(|e| OcrError::NoTesseract(format!("{} could not start: {e}", self.program.display())))?;
+                }),
+            )
+            .env("TMP", &dir.path)
+            .env("TEMP", &dir.path);
+        if packaged_path().as_ref() == Some(&self.program) {
+            command.env("TESSDATA_PREFIX", self.program.with_file_name(""));
+        }
+        let mut child = command.spawn().map_err(|e| OcrError::NoTesseract(format!("{} could not start: {e}", self.program.display())))?;
         let started = Instant::now();
         let status = loop {
             match child.try_wait() {
@@ -588,16 +624,23 @@ impl Recognizer for TesseractCli {
                 )));
             }
         }
-        let png = encode_png(image)?;
+        let bundled = packaged_path().as_ref() == Some(&self.program);
+        let raster = if bundled { encode_pgm(image) } else { encode_png(image)? };
         let dir = TempDir::create()?;
-        let png_path = dir.path.join("page.png");
+        let image_path = dir.path.join(if bundled { "page.pgm" } else { "page.png" });
         {
-            let mut f = std::fs::File::create(&png_path).map_err(|e| OcrError::Process(format!("creating the image file failed: {e}")))?;
+            let mut f = std::fs::File::create(&image_path).map_err(|e| OcrError::Process(format!("creating the image file failed: {e}")))?;
             set_private(&mut f);
-            f.write_all(&png).map_err(|e| OcrError::Process(format!("writing the image failed: {e}")))?;
+            f.write_all(&raster).map_err(|e| OcrError::Process(format!("writing the image failed: {e}")))?;
         }
-        // Fixed argv, no shell: tesseract <png> stdout -l <lang> tsv.
-        let (tsv, stderr) = self.run_capture(&[&png_path.to_string_lossy(), "stdout", "-l", &lang, "tsv"], self.timeout, self.max_output)?;
+        let input = image_path.to_string_lossy();
+        let mut args = vec![input.as_ref(), "stdout", "-l", &lang];
+        if bundled {
+            args.extend(["-c", "tessedit_create_tsv=1"]);
+        } else {
+            args.push("tsv");
+        }
+        let (tsv, stderr) = self.run_capture(&args, self.timeout, self.max_output)?;
         let unloaded = unloaded_packs(&lang, &stderr);
         if !unloaded.is_empty() {
             return Err(OcrError::Recognize(format!(
@@ -611,6 +654,17 @@ impl Recognizer for TesseractCli {
         }
         Ok(lines)
     }
+}
+
+/// Native PNM needs no external image libraries. Composite transparent areas on white.
+fn encode_pgm(image: &OcrImage) -> Vec<u8> {
+    let mut bytes = format!("P5\n{} {}\n255\n", image.width, image.height).into_bytes();
+    bytes.reserve(image.rgba.len() / 4);
+    for pixel in image.rgba.as_chunks::<4>().0 {
+        let gray = (77 * u32::from(pixel[0]) + 150 * u32::from(pixel[1]) + 29 * u32::from(pixel[2]) + 128) >> 8;
+        bytes.push((255 - ((255 - gray) * u32::from(pixel[3]) + 127) / 255) as u8);
+    }
+    bytes
 }
 
 /// Encode an RGBA raster as PNG (the interchange format Tesseract reads best).
@@ -812,6 +866,24 @@ mod tests {
             let mapped = language_code(code);
             assert!(LANGUAGE_CODES.iter().any(|(_, v)| *v == mapped), "{code:?} → {mapped:?} is not allow-listed");
         }
+    }
+
+    #[test]
+    fn offline_page_composites_transparency_and_preserves_ink() {
+        let image = OcrImage::new(2, 1, vec![0, 0, 0, 0, 0, 0, 0, 255]).unwrap();
+        assert_eq!(encode_pgm(&image), b"P5\n2 1\n255\n\xff\x00");
+    }
+
+    #[test]
+    fn offline_helper_must_match_the_build_digest() {
+        use sha2::{Digest, Sha256};
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("helper");
+        let hash = Sha256::digest(b"original").iter().map(|b| format!("{b:02x}")).collect::<String>();
+        std::fs::write(&file, b"original").unwrap();
+        assert!(check_program(&file, &hash));
+        std::fs::write(&file, b"changed").unwrap();
+        assert!(!check_program(&file, &hash));
     }
 
     #[test]
