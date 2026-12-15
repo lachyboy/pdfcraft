@@ -63,16 +63,50 @@ pub struct OcrDraft {
     pub output_folder: Option<String>,
 }
 
+fn offline_ocr() -> bool {
+    #[cfg(windows)]
+    return pdfcraft_ocr::tesseract::offline_build();
+    #[cfg(not(windows))]
+    false
+}
+
+fn document_code(choice: &str, interface: &str) -> &'static str {
+    let code = match (choice, interface) {
+        ("app", "zh-hans") => "zh",
+        ("app", "pt-br") => "pt",
+        ("app", lang) => lang,
+        (explicit, _) => explicit,
+    };
+    pdfcraft_engine::ocr::language_for(EngineChoice::Tesseract, code)
+}
+
+fn readable_choice(engine: EngineChoice, choice: &str) -> &'static str {
+    if engine == EngineChoice::Tesseract && choice == "app" && offline_ocr() { "app" } else { pdfcraft_engine::ocr::language_for(engine, choice) }
+}
+
+fn known_choice(choice: &str) -> bool {
+    (offline_ocr() && choice == "app") || pdfcraft_engine::ocr::language_name(choice).is_some()
+}
+
+pub(crate) fn language_label(code: &str, name: &str) -> String {
+    if code == "app" {
+        let current = document_code(code, crate::i18n::current().code());
+        format!("{} ({current})", tl!("Automatic"))
+    } else {
+        tl!(name).to_string()
+    }
+}
+
 impl Default for OcrDraft {
     fn default() -> Self {
         OcrDraft {
             pages: OcrPages::All,
             from: 1,
             to: 1,
-            language: "en".into(),
+            language: if offline_ocr() { "app" } else { "en" }.into(),
             dpi: 300,
             text_pages: false,
-            engine: EngineChoice::default(),
+            engine: if offline_ocr() { EngineChoice::Tesseract } else { EngineChoice::default() },
             strategy: MergeStrategy::default(),
             auto_rotate: false,
             deskew: false,
@@ -91,7 +125,7 @@ impl OcrDraft {
     /// Keep the language one the chosen engine can be asked for: Tesseract's languages need
     /// Tesseract chosen, so changing the engine away from it goes back to English.
     pub(crate) fn keep_language_readable(&mut self) {
-        let readable = pdfcraft_engine::ocr::language_for(self.engine, &self.language);
+        let readable = readable_choice(self.engine, &self.language);
         if readable != self.language {
             self.language = readable.to_string();
         }
@@ -102,7 +136,11 @@ impl OcrDraft {
         OcrSettings {
             dpi: self.dpi as f32,
             // Only a language the chosen engine can be asked for reaches a run.
-            language: pdfcraft_engine::ocr::language_for(self.engine, &self.language).to_string(),
+            language: match readable_choice(self.engine, &self.language) {
+                "app" => document_code("app", crate::i18n::current().code()),
+                code => code,
+            }
+            .to_string(),
             engine: self.engine,
             strategy: self.strategy,
             auto_rotate: self.auto_rotate,
@@ -120,7 +158,7 @@ impl OcrDraft {
     /// Restore from the preferences JSON (`ocr` object); unknown or malformed values keep the
     /// defaults, like every other restored setting.
     pub fn apply_pref(&mut self, v: &serde_json::Value) {
-        if let Some(l) = v["language"].as_str().filter(|l| pdfcraft_engine::ocr::language_name(l).is_some()) {
+        if let Some(l) = v["language"].as_str().filter(|l| known_choice(l)) {
             self.language = l.to_string();
         }
         if let Some(e) = v["engine"].as_str() {
@@ -286,6 +324,9 @@ fn page_range_of(d: &OcrDraft, count: usize) -> PageRange {
 /// choice shows as what it is and a run with it fails with Tesseract's own message.
 pub(crate) fn language_choices(engine: EngineChoice, chosen: &str) -> Vec<(&'static str, &'static str)> {
     let mut choices = pdfcraft_engine::ocr::document_languages(engine);
+    if engine == EngineChoice::Tesseract && offline_ocr() {
+        choices.insert(0, ("app", "Automatic"));
+    }
     let chosen = pdfcraft_engine::ocr::language_for(engine, chosen);
     if !choices.iter().any(|choice| choice.0 == chosen)
         && let Some(name) = pdfcraft_engine::ocr::language_name(chosen)
@@ -345,7 +386,7 @@ fn draft_from(d: &mut OcrDraft, fields: &DialogFields, count: usize) {
             _ => {}
         }
     }
-    if let Some(l) = fields.text("language").filter(|l| pdfcraft_engine::ocr::language_name(l).is_some()) {
+    if let Some(l) = fields.text("language").filter(|l| known_choice(l)) {
         d.language = l.to_string();
     }
     if let Some(e) = fields.text("engine") {
@@ -391,11 +432,11 @@ fn recognize_dialog(fields: &mut DialogFields, count: usize, current: usize) -> 
     // installed (#7496). A language the engine chosen now cannot be asked for (the engine was
     // changed away from Tesseract) goes back to English, so the row never shows a choice its
     // list lacks.
-    let readable = pdfcraft_engine::ocr::language_for(engine, fields.text("language").unwrap_or_default());
+    let readable = readable_choice(engine, fields.text("language").unwrap_or_default());
     if fields.text("language") != Some(readable) {
         fields.set("language", readable.to_string());
     }
-    let languages = language_choices(engine, readable).into_iter().map(|(code, name)| (code.to_string(), tl!(name).into())).collect();
+    let languages = language_choices(engine, readable).into_iter().map(|(code, name)| (code.to_string(), language_label(code, name))).collect();
     let engine_names = |choice: EngineChoice| match choice {
         EngineChoice::Auto => tl!("Automatic"),
         EngineChoice::Ocrs => tl!("Built-in"),
@@ -614,7 +655,11 @@ impl PdfCraftApp {
         let Some(scan) = self.scan_to_read() else { return };
         // the engine this run will use, not always the built-in one
         let mut settings = self.ocr_draft.settings();
-        if pdfcraft_engine::ocr::engine_unavailable_reason(settings.engine).is_some() {
+        // A desktop probe can still be pending on the very first Edit. Parking that page
+        // until the web model callback would leave it unread forever on Windows.
+        // Let the worker check the packaged program and report any failure instead.
+        let packaged = offline_ocr() && settings.engine == EngineChoice::Tesseract;
+        if !packaged && pdfcraft_engine::ocr::engine_unavailable_reason(settings.engine).is_some() {
             self.await_ocr_models(&scan);
             return;
         }
@@ -1253,6 +1298,14 @@ fn recognize_guarded<T>(recognize: impl FnOnce() -> Result<T, String>) -> Result
 
 #[cfg(test)]
 mod tests {
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn offline_language_tracks_the_interface_until_overridden() {
+        for (ui, expected) in [("sk", "sk"), ("sl", "sl"), ("pt-br", "pt"), ("zh-hans", "zh"), ("zh-hant", "zh-hant"), ("ckb", "en")] {
+            assert_eq!(super::document_code("app", ui), expected);
+            assert_eq!(super::document_code("cs", ui), "cs");
+        }
+    }
     use super::*;
     use crate::{LeftPanel, Mode, QuickTool};
     use craft::host::{AppInfo, ManualJobs};

@@ -24,7 +24,8 @@ let layer = visible_text_layer(&placed, &plan);          // visible text: the ed
   CC-BY-SA-4.0, fetched by `cargo xtask models`; found via `$PDFCRAFT_MODELS` or `models/`
   beside the executable — see ATTRIBUTION.toml), and — off the web build —
   `tesseract::TesseractCli`, which drives an installed `tesseract` binary as an external
-  process: never linked, bundled or downloaded. Implementations are shared across threads
+  process. The optional [Windows offline build](../../packaging/windows/OFFLINE-OCR.md)
+  supplies its own executable and language data. Implementations are shared across threads
   (`Send + Sync`); nothing spawns on wasm32.
 - **The tesseract process is fenced in.** The program comes from a user-configured location or
   the PATH, never from document data (the engine validates a configured path as an absolute
@@ -42,7 +43,7 @@ let layer = visible_text_layer(&placed, &plan);          // visible text: the ed
   separately. For Slovak, use `sk` with `slk.traineddata`. For a mixed Slovak and Czech scan,
   `sk+cs` requires both `slk` and `ces`. Slovenian uses `sl` (`slv`). The existing OCR codes
   `zh` and `pt` cover Simplified Chinese and Portuguese. Traditional Chinese uses `zh-hant`.
-  The interface language does not select or install an OCR model.
+  Windows offline builds start with the interface language. A manual selection takes precedence.
 - **Confidence drives review.** One classifier (`band_for`) puts a word in the High
   (≥ 90), Medium (70–89) or Low (< 70) band — the review overlay's colours, the legend and the
   counts; the batch flag rule (`low_confidence`, default threshold 60) is deliberately a

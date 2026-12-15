@@ -149,7 +149,8 @@ fn centre(app: &mut PdfCraftApp, ui: &mut Ui, n: &mut Intents) {
 
 /// The language dropdown's text: its name and its code ("English (en)").
 fn language_name(code: &str, name: &str) -> String {
-    format!("{name} ({code})")
+    let label = ocr_ui::language_label(code, name);
+    if code == "app" { label } else { format!("{label} ({code})") }
 }
 
 /// The Engine dropdown's entries. An engine that cannot run is disabled and says why; the others
