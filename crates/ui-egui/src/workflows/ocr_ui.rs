@@ -436,7 +436,8 @@ fn recognize_dialog(fields: &mut DialogFields, count: usize, current: usize) -> 
     if fields.text("language") != Some(readable) {
         fields.set("language", readable.to_string());
     }
-    let languages = language_choices(engine, readable).into_iter().map(|(code, name)| (code.to_string(), language_label(code, name))).collect();
+    let languages =
+        language_choices(engine, readable).into_iter().map(|(code, name)| (code.to_string(), language_label(code, name).into())).collect();
     let engine_names = |choice: EngineChoice| match choice {
         EngineChoice::Auto => tl!("Automatic"),
         EngineChoice::Ocrs => tl!("Built-in"),
